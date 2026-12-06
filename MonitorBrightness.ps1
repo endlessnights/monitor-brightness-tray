@@ -74,6 +74,13 @@ public sealed class MonitorDevice : IDisposable {
     public uint ContrastCurrent;
     public string ContrastError;
     public bool ContrastHighLevel;
+    public bool PresetOk;
+    public uint PresetCurrent;
+    public List<uint> PresetValues=new List<uint>();
+    public bool RgbOk;
+    public uint[] GainCur=new uint[3];
+    public uint[] GainMax=new uint[3];
+    public string ColorError;
     public override string ToString() { return Name; }
     public void Dispose() {
         if (Handle != IntPtr.Zero) { NativeMonitor.DestroyPhysicalMonitor(Handle); Handle = IntPtr.Zero; }
@@ -101,6 +108,78 @@ public static class NativeMonitor {
     [DllImport("dxva2.dll", SetLastError=true)] static extern bool GetMonitorContrast(IntPtr monitor, out uint minimum, out uint current, out uint maximum);
     [DllImport("dxva2.dll", SetLastError=true)] static extern bool SetMonitorContrast(IntPtr monitor, uint value);
     [DllImport("dxva2.dll", SetLastError=true)] public static extern bool DestroyPhysicalMonitor(IntPtr monitor);
+    [DllImport("dxva2.dll")] static extern bool GetCapabilitiesStringLength(IntPtr monitor, out uint length);
+    [DllImport("dxva2.dll")] static extern bool CapabilitiesRequestAndCapabilitiesReply(IntPtr monitor, System.Text.StringBuilder caps, uint length);
+    static readonly byte[] GainCodes={0x16,0x18,0x1A};
+    static Dictionary<string,List<uint>> presetCache=new Dictionary<string,List<uint>>();
+    public static string PresetName(uint v) {
+        switch (v) {
+            case 1: return "sRGB"; case 2: return "Native"; case 3: return "4000 K"; case 4: return "5000 K";
+            case 5: return "6500 K"; case 6: return "7500 K"; case 7: return "8200 K"; case 8: return "9300 K";
+            case 9: return "10000 K"; case 10: return "11500 K"; case 11: return "User"; case 12: return "User 2"; case 13: return "User 3";
+        }
+        return "Mode " + v;
+    }
+    // Colour presets the monitor lists in its MCCS capabilities string (VCP 0x14); cached per model.
+    static List<uint> ReadPresetList(MonitorDevice device) {
+        List<uint> values;
+        if (presetCache.TryGetValue(device.Name, out values)) return values;
+        values=new List<uint>();
+        try {
+            uint length;
+            Pace();
+            if (GetCapabilitiesStringLength(device.Handle, out length) && length > 0) {
+                System.Text.StringBuilder sb=new System.Text.StringBuilder((int)length);
+                Pace();
+                if (CapabilitiesRequestAndCapabilitiesReply(device.Handle, sb, length)) {
+                    System.Text.RegularExpressions.Match m=System.Text.RegularExpressions.Regex.Match(sb.ToString(), @"[\s)]14\(([0-9A-Fa-f\s]*)\)");
+                    if (m.Success) foreach (string t in m.Groups[1].Value.Split(new char[]{' '}, StringSplitOptions.RemoveEmptyEntries)) values.Add(Convert.ToUInt32(t, 16));
+                }
+            }
+        } catch (Exception) { }
+        if (values.Count > 0) presetCache[device.Name]=values;
+        return values;
+    }
+    public static void ReadGains(MonitorDevice device) {
+        device.RgbOk=false;
+        uint type, current, maximum;
+        for (int i=0; i<3; i++) {
+            Pace();
+            if (!GetVCPFeatureAndVCPFeatureReply(device.Handle, GainCodes[i], out type, out current, out maximum) || maximum == 0 || current > maximum) return;
+            device.GainCur[i]=current; device.GainMax[i]=maximum;
+        }
+        device.RgbOk=true;
+    }
+    // Colour controls are optional: failures here never mark the monitor as failing.
+    public static void ReadColor(MonitorDevice device) {
+        device.PresetOk=false; device.RgbOk=false; device.ColorError=null;
+        uint type, current, maximum;
+        Pace();
+        if (GetVCPFeatureAndVCPFeatureReply(device.Handle, 0x14, out type, out current, out maximum)) {
+            device.PresetCurrent=current;
+            device.PresetValues=new List<uint>(ReadPresetList(device));
+            if (!device.PresetValues.Contains(current)) device.PresetValues.Add(current);
+            device.PresetOk=true;
+        }
+        ReadGains(device);
+    }
+    public static void WritePreset(MonitorDevice device, uint value) {
+        Pace();
+        if (!SetVCPFeature(device.Handle, 0x14, value)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        device.PresetCurrent=value;
+        // Show what the monitor really accepted; it may refuse or adjust a preset.
+        try {
+            uint type, current, maximum;
+            Pace();
+            if (GetVCPFeatureAndVCPFeatureReply(device.Handle, 0x14, out type, out current, out maximum)) device.PresetCurrent=current;
+        } catch (Exception) { }
+    }
+    public static void WriteGain(MonitorDevice device, int channel, int percent) {
+        uint value=(uint)Math.Round(device.GainMax[channel] * (Math.Max(0, Math.Min(100, percent)) / 100.0));
+        Pace();
+        if (!SetVCPFeature(device.Handle, GainCodes[channel], value)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        device.GainCur[channel]=value;
+    }
     public static void Read(MonitorDevice device) {
         uint type, current, maximum;
         Pace();
@@ -164,6 +243,7 @@ public static class NativeMonitor {
                 MonitorDevice device = new MonitorDevice { Handle=item.Handle, Name=item.Description };
                 try { Read(device); } catch (Exception ex) { device.Error=ex.Message; }
                 try { ReadContrast(device); } catch (Exception ex) { device.ContrastError=ex.Message; }
+                if (device.Error == null) { try { ReadColor(device); } catch (Exception ex) { device.ColorError=ex.Message; } }
                 result.Add(device);
             }
             return true;
@@ -175,15 +255,93 @@ public static class NativeMonitor {
         return result;
     }
 }
+public sealed class BigSlider : Control {
+    int val, min=0, max=100;
+    const int Thumb=26;
+    public event EventHandler ValueChanged;
+    public BigSlider() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop=true; Height=36; Cursor=Cursors.Hand;
+    }
+    public int Value {
+        get { return val; }
+        set {
+            int v=Math.Max(min, Math.Min(max, value));
+            if (v == val) return;
+            val=v; Invalidate();
+            if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+    }
+    int ToValue(int x) {
+        double f=(x - Thumb/2.0) / Math.Max(1, Width - Thumb);
+        return (int)Math.Round(min + Math.Max(0, Math.Min(1, f)) * (max - min));
+    }
+    protected override void OnMouseDown(MouseEventArgs e) {
+        if (e.Button == MouseButtons.Left && Enabled) { Focus(); Capture=true; Value=ToValue(e.X); }
+        base.OnMouseDown(e);
+    }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        if (Capture && Enabled && (e.Button & MouseButtons.Left) != 0) Value=ToValue(e.X);
+        base.OnMouseMove(e);
+    }
+    protected override void OnMouseUp(MouseEventArgs e) { Capture=false; base.OnMouseUp(e); }
+    protected override bool IsInputKey(Keys key) {
+        switch (key) {
+            case Keys.Left: case Keys.Right: case Keys.Up: case Keys.Down:
+            case Keys.PageUp: case Keys.PageDown: case Keys.Home: case Keys.End: return true;
+        }
+        return base.IsInputKey(key);
+    }
+    protected override void OnKeyDown(KeyEventArgs e) {
+        switch (e.KeyCode) {
+            case Keys.Left: case Keys.Down: Value=val-1; break;
+            case Keys.Right: case Keys.Up: Value=val+1; break;
+            case Keys.PageDown: Value=val-10; break;
+            case Keys.PageUp: Value=val+10; break;
+            case Keys.Home: Value=min; break;
+            case Keys.End: Value=max; break;
+        }
+        base.OnKeyDown(e);
+    }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g=e.Graphics;
+        g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.Clear(Parent != null ? Parent.BackColor : BackColor);
+        float cy=Height/2f, x0=Thumb/2f, x1=Width-Thumb/2f;
+        float tx=x0 + (x1-x0) * (val-min) / (float)(max-min);
+        Color accent=Enabled ? Color.FromArgb(0,120,212) : Color.FromArgb(175,175,175);
+        Color rail=Enabled ? Color.FromArgb(205,208,212) : Color.FromArgb(225,225,225);
+        using (Pen p=new Pen(rail, 12f)) { p.StartCap=System.Drawing.Drawing2D.LineCap.Round; p.EndCap=System.Drawing.Drawing2D.LineCap.Round; g.DrawLine(p, x0, cy, x1, cy); }
+        using (Pen p=new Pen(accent, 12f)) { p.StartCap=System.Drawing.Drawing2D.LineCap.Round; p.EndCap=System.Drawing.Drawing2D.LineCap.Round; g.DrawLine(p, x0, cy, tx, cy); }
+        RectangleF r=new RectangleF(tx-Thumb/2f+1, cy-Thumb/2f+1, Thumb-2, Thumb-2);
+        using (SolidBrush b=new SolidBrush(Color.White)) g.FillEllipse(b, r);
+        using (Pen p=new Pen(accent, 3f)) g.DrawEllipse(p, r);
+        if (Focused && Enabled) using (Pen p=new Pen(Color.FromArgb(120,0,120,212), 1f)) g.DrawEllipse(p, r.X-3, r.Y-3, r.Width+6, r.Height+6);
+    }
+}
+public sealed class PresetItem {
+    public uint Value; public string Name;
+    public override string ToString() { return Name; }
+}
 public sealed class BrightnessApp : ApplicationContext {
     NotifyIcon tray;
     Icon monitorIcon;
     Form popup;
     ComboBox displays;
-    TrackBar slider;
-    TrackBar contrastSlider;
+    BigSlider slider;
+    BigSlider contrastSlider;
+    BigSlider[] gain=new BigSlider[3];
+    Label[] gainLabel=new Label[3];
     Label brightnessLabel;
     Label contrastLabel;
+    Label presetLabel;
+    Label rgbHint;
+    ComboBox preset;
+    Button colorsBtn;
+    Button refresh;
     Label status;
     System.Windows.Forms.Timer debounce;
     System.Windows.Forms.Timer recovery;
@@ -195,19 +353,34 @@ public sealed class BrightnessApp : ApplicationContext {
     bool loading;
     bool brightnessPending;
     bool contrastPending;
+    bool presetPending;
+    bool[] gainPending=new bool[3];
+    bool colorsExpanded;
+    static readonly string[] GainNames={"Red","Green","Blue"};
+    const int W=300;
     public BrightnessApp() {
-        popup = new Form { Text="Monitor Brightness", ClientSize=new Size(380,345), FormBorderStyle=FormBorderStyle.FixedToolWindow, ShowInTaskbar=false, TopMost=true, StartPosition=FormStartPosition.Manual };
-        displays = new ComboBox { Left=14, Top=14, Width=350, DropDownStyle=ComboBoxStyle.DropDownList };
-        brightnessLabel = new Label { Left=16, Top=49, Width=348, Height=20, Text="Brightness" };
-        slider = new TrackBar { Left=10, Top=72, Width=358, Minimum=0, Maximum=100, TickFrequency=10, SmallChange=1, LargeChange=10 };
-        contrastLabel = new Label { Left=16, Top=122, Width=348, Height=20, Text="Contrast" };
-        contrastSlider = new TrackBar { Left=10, Top=145, Width=358, Minimum=0, Maximum=100, TickFrequency=10, SmallChange=1, LargeChange=10 };
-        status = new Label { Left=16, Top=198, Width=348, Height=102 };
-        Button refresh = new Button { Text="Refresh", Left=264, Top=310, Width=100 };
-        popup.Controls.AddRange(new Control[] { displays, brightnessLabel, slider, contrastLabel, contrastSlider, status, refresh });
+        popup = new Form { Text="Monitor Brightness", ClientSize=new Size(W,240), FormBorderStyle=FormBorderStyle.FixedToolWindow, ShowInTaskbar=false, TopMost=true, StartPosition=FormStartPosition.Manual };
+        displays = new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList };
+        brightnessLabel = new Label { Text="Brightness" };
+        slider = new BigSlider();
+        contrastLabel = new Label { Text="Contrast" };
+        contrastSlider = new BigSlider();
+        colorsBtn = new Button { Text="Colors \u25BC", FlatStyle=FlatStyle.System };
+        refresh = new Button { Text="Refresh", FlatStyle=FlatStyle.System };
+        presetLabel = new Label { Text="Preset", TextAlign=ContentAlignment.MiddleLeft };
+        preset = new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList };
+        rgbHint = new Label { Text="RGB sliders work with the User preset.", ForeColor=Color.DimGray };
+        status = new Label { ForeColor=Color.DimGray };
+        List<Control> all=new List<Control> { displays, brightnessLabel, slider, contrastLabel, contrastSlider, colorsBtn, refresh, presetLabel, preset, rgbHint, status };
+        for (int i=0; i<3; i++) {
+            gainLabel[i]=new Label { Text=GainNames[i] };
+            gain[i]=new BigSlider();
+            all.Add(gainLabel[i]); all.Add(gain[i]);
+        }
+        popup.Controls.AddRange(all.ToArray());
         debounce = new System.Windows.Forms.Timer { Interval=700 };
         debounce.Tick += delegate {
-            if (slider.Capture || contrastSlider.Capture || busy) return;
+            if (Dragging() || busy) return;
             debounce.Stop(); Apply();
         };
         recovery = new System.Windows.Forms.Timer { Interval=1000 };
@@ -215,7 +388,7 @@ public sealed class BrightnessApp : ApplicationContext {
             if (!busy && nextRecovery != DateTime.MinValue && DateTime.UtcNow >= nextRecovery) Reload();
         };
         recovery.Start();
-        displays.SelectedIndexChanged += delegate { debounce.Stop(); brightnessPending=false; contrastPending=false; UpdateSelection(); };
+        displays.SelectedIndexChanged += delegate { debounce.Stop(); ClearPending(); UpdateSelection(); };
         slider.ValueChanged += delegate {
             if (loading) return;
             brightnessLabel.Text="Brightness: " + slider.Value + "%";
@@ -228,6 +401,22 @@ public sealed class BrightnessApp : ApplicationContext {
             contrastPending=true;
             debounce.Stop(); debounce.Start();
         };
+        for (int i=0; i<3; i++) {
+            int idx=i;
+            gain[idx].ValueChanged += delegate {
+                if (loading) return;
+                gainLabel[idx].Text=GainNames[idx] + ": " + gain[idx].Value + "%";
+                gainPending[idx]=true;
+                debounce.Stop(); debounce.Start();
+            };
+        }
+        preset.SelectedIndexChanged += delegate {
+            if (loading) return;
+            presetPending=true;
+            UpdateColorEnable();
+            debounce.Stop(); debounce.Start();
+        };
+        colorsBtn.Click += delegate { colorsExpanded=!colorsExpanded; Layout(); };
         refresh.Click += delegate { Reload(); };
         popup.FormClosing += delegate(object sender, FormClosingEventArgs e) { e.Cancel=true; popup.Hide(); };
         popup.Deactivate += delegate { popup.Hide(); };
@@ -248,24 +437,74 @@ public sealed class BrightnessApp : ApplicationContext {
         popup.Icon=monitorIcon;
         tray = new NotifyIcon { Icon=monitorIcon, Text="Monitor Brightness - brightness and contrast", ContextMenuStrip=menu, Visible=true };
         tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowPopup(); };
+        slider.Enabled=false; contrastSlider.Enabled=false; preset.Enabled=false; for (int i=0; i<3; i++) gain[i].Enabled=false;
+        Layout();
         EventHandler initialLoad=null;
         initialLoad=delegate { Application.Idle -= initialLoad; Reload(); };
         Application.Idle += initialLoad;
         tray.ShowBalloonTip(3500, "Monitor Brightness", "Click the tray icon to adjust brightness.", ToolTipIcon.Info);
     }
+    bool Dragging() {
+        return slider.Capture || contrastSlider.Capture || gain[0].Capture || gain[1].Capture || gain[2].Capture;
+    }
+    void ClearPending() {
+        brightnessPending=false; contrastPending=false; presetPending=false;
+        for (int i=0; i<3; i++) gainPending[i]=false;
+    }
+    // Positions all controls; sections that the selected monitor cannot control are hidden.
+    void Layout() {
+        MonitorDevice d=displays.SelectedItem as MonitorDevice;
+        bool colorsAvail=d != null && (d.PresetOk || d.RgbOk);
+        bool show=colorsAvail && colorsExpanded;
+        int oldBottom=popup.Bottom;
+        int y=12;
+        displays.SetBounds(12, y, W-24, 26); y+=36;
+        brightnessLabel.SetBounds(12, y, W-24, 20); y+=22;
+        slider.SetBounds(8, y, W-16, 36); y+=44;
+        contrastLabel.SetBounds(12, y, W-24, 20); y+=22;
+        contrastSlider.SetBounds(8, y, W-16, 36); y+=46;
+        colorsBtn.Visible=colorsAvail;
+        colorsBtn.Text=colorsExpanded ? "Colors \u25B2" : "Colors \u25BC";
+        colorsBtn.SetBounds(12, y, 130, 30);
+        refresh.SetBounds(W-12-100, y, 100, 30); y+=40;
+        bool showPreset=show && d.PresetOk, showRgb=show && d.RgbOk;
+        presetLabel.Visible=showPreset; preset.Visible=showPreset;
+        if (showPreset) {
+            presetLabel.SetBounds(12, y, 54, 26); preset.SetBounds(70, y, W-82, 26); y+=34;
+        }
+        rgbHint.Visible=showRgb && !gain[0].Enabled;
+        if (rgbHint.Visible) { rgbHint.SetBounds(12, y, W-24, 18); y+=22; }
+        for (int i=0; i<3; i++) {
+            gainLabel[i].Visible=showRgb; gain[i].Visible=showRgb;
+            if (showRgb) {
+                gainLabel[i].SetBounds(12, y, W-24, 20); y+=22;
+                gain[i].SetBounds(8, y, W-16, 36); y+=42;
+            }
+        }
+        status.SetBounds(12, y, W-24, status.Text.Length > 0 ? 36 : 4); y+=status.Height+8;
+        popup.ClientSize=new Size(W, y);
+        if (popup.Visible) {
+            Rectangle area=Screen.FromControl(popup).WorkingArea;
+            popup.Top=Math.Max(area.Top, Math.Min(oldBottom-popup.Height, area.Bottom-popup.Height));
+        }
+    }
+    void SetStatus(string text) { status.Text=text; Layout(); }
+    // Short transient messages go to the title bar so the window height never jumps.
+    void SetTitle(string text) { popup.Text=text == null ? "Monitor Brightness" : "Monitor Brightness - " + text; }
     void Reload() {
         if (busy || exiting) return;
         if (nextRecovery != DateTime.MinValue && DateTime.UtcNow < nextRecovery) {
-            status.Text="DDC/CI cooling down. Automatic retry in " + Math.Max(1, (int)Math.Ceiling((nextRecovery-DateTime.UtcNow).TotalSeconds)) + "s.";
+            SetStatus("DDC/CI cooling down. Automatic retry in " + Math.Max(1, (int)Math.Ceiling((nextRecovery-DateTime.UtcNow).TotalSeconds)) + "s.");
             return;
         }
         debounce.Stop();
-        brightnessPending=false; contrastPending=false;
+        ClearPending();
         string previous = displays.SelectedItem == null ? null : displays.SelectedItem.ToString();
         loading=true;
         displays.Items.Clear();
         slider.Enabled=false; contrastSlider.Enabled=false; displays.Enabled=false;
-        status.Text="Reading monitor settings...";
+        preset.Enabled=false; for (int i=0; i<3; i++) gain[i].Enabled=false;
+        SetTitle("Reading..."); SetStatus("");
         RunIo(delegate {
             foreach (MonitorDevice device in devices) device.Dispose();
             devices.Clear();
@@ -278,9 +517,9 @@ public sealed class BrightnessApp : ApplicationContext {
             if (selected < 0) selected=devices.FindIndex(d => d.Name.IndexOf("ViewSonic", StringComparison.OrdinalIgnoreCase) >= 0 || d.Name.IndexOf("VX2780", StringComparison.OrdinalIgnoreCase) >= 0);
             if (selected < 0 && devices.Count > 0) selected=0;
             displays.SelectedIndex=selected;
-          } catch (Exception ex) { status.Text=ex.Message; }
+          } catch (Exception ex) { SetStatus(ex.Message); }
           finally { loading=false; displays.Enabled=true; }
-          if (error == null) UpdateSelection();
+          if (error == null) { UpdateSelection(); SetTitle(null); }
           ScheduleRecovery(error != null);
         });
     }
@@ -303,7 +542,15 @@ public sealed class BrightnessApp : ApplicationContext {
         if (!failed) { recoverySeconds=15; nextRecovery=DateTime.MinValue; return; }
         nextRecovery=DateTime.UtcNow.AddSeconds(recoverySeconds);
         recoverySeconds=Math.Min(120, recoverySeconds * 2);
-        status.Text += "\r\nAutomatic retry after a pause.";
+        SetStatus(status.Text + "\r\nAutomatic retry after a pause.");
+    }
+    // RGB gain only has an effect in a user colour preset (0x0B and up in MCCS).
+    void UpdateColorEnable() {
+        MonitorDevice d=displays.SelectedItem as MonitorDevice;
+        PresetItem p=preset.SelectedItem as PresetItem;
+        bool userMode=d != null && d.RgbOk && (!d.PresetOk || (p != null && p.Value >= 0x0B));
+        for (int i=0; i<3; i++) gain[i].Enabled=userMode;
+        Layout();
     }
     void UpdateSelection() {
         if (loading) return;
@@ -312,7 +559,8 @@ public sealed class BrightnessApp : ApplicationContext {
         contrastSlider.Enabled=device != null && device.Handle != IntPtr.Zero && device.ContrastError == null && device.ContrastMaximum > 0;
         brightnessLabel.Text="Brightness: unavailable";
         contrastLabel.Text="Contrast: unavailable";
-        if (device == null) { status.Text="No monitors found. Click Refresh after reconnecting."; return; }
+        preset.Items.Clear();
+        if (device == null) { SetStatus("No monitors found. Click Refresh after reconnecting."); return; }
         loading=true;
         if (slider.Enabled) {
             slider.Value=(int)Math.Round(100.0 * device.Current / device.Maximum);
@@ -322,27 +570,47 @@ public sealed class BrightnessApp : ApplicationContext {
             contrastSlider.Value=(int)Math.Round(100.0 * (device.ContrastCurrent - device.ContrastMinimum) / (device.ContrastMaximum - device.ContrastMinimum));
             contrastLabel.Text="Contrast: " + contrastSlider.Value + "%";
         }
+        preset.Enabled=device.PresetOk;
+        if (device.PresetOk) {
+            foreach (uint v in device.PresetValues) {
+                int at=preset.Items.Add(new PresetItem { Value=v, Name=NativeMonitor.PresetName(v) });
+                if (v == device.PresetCurrent) preset.SelectedIndex=at;
+            }
+        }
+        if (device.RgbOk) {
+            for (int i=0; i<3; i++) {
+                gain[i].Value=(int)Math.Round(100.0 * device.GainCur[i] / device.GainMax[i]);
+                gainLabel[i].Text=GainNames[i] + ": " + gain[i].Value + "%";
+            }
+        }
         loading=false;
-        status.Text=device.Error != null ? "Brightness unavailable: " + device.Error : "";
-        if (device.ContrastError != null) status.Text += (status.Text.Length > 0 ? "\r\n" : "") + "Contrast unavailable: " + device.ContrastError;
+        string text=device.Error != null ? "Brightness unavailable: " + device.Error : "";
+        if (device.ContrastError != null) text += (text.Length > 0 ? "\r\n" : "") + "Contrast unavailable: " + device.ContrastError;
+        status.Text=text;
+        UpdateColorEnable();
     }
     void Apply() {
         if (busy || exiting) return;
         if (nextRecovery != DateTime.MinValue && DateTime.UtcNow < nextRecovery) {
-            brightnessPending=false; contrastPending=false;
+            ClearPending();
             UpdateSelection();
-            status.Text="DDC/CI cooling down. Automatic retry after a pause.";
+            SetStatus("DDC/CI cooling down. Automatic retry after a pause.");
             return;
         }
         MonitorDevice device=displays.SelectedItem as MonitorDevice;
-        bool writeBrightness=brightnessPending, writeContrast=contrastPending;
-        brightnessPending=false; contrastPending=false;
+        bool writeBrightness=brightnessPending, writeContrast=contrastPending, writePreset=presetPending;
+        bool[] writeGain=(bool[])gainPending.Clone();
+        ClearPending();
         if (device == null) return;
         int brightness=slider.Value, contrast=contrastSlider.Value;
+        int[] gains={ gain[0].Value, gain[1].Value, gain[2].Value };
+        PresetItem chosen=preset.SelectedItem as PresetItem;
         writeBrightness=writeBrightness && slider.Enabled;
         writeContrast=writeContrast && contrastSlider.Enabled;
+        writePreset=writePreset && chosen != null && device.PresetOk;
+        for (int i=0; i<3; i++) writeGain[i]=writeGain[i] && gain[i].Enabled && device.RgbOk;
         displays.Enabled=false;
-        status.Text="Applying...";
+        SetTitle("Applying..."); SetStatus("");
         RunIo(delegate {
             // Stop on the first error; do not send another command into a failing connection.
             if (writeBrightness) {
@@ -353,15 +621,30 @@ public sealed class BrightnessApp : ApplicationContext {
                 try { NativeMonitor.WriteContrast(device, contrast); }
                 catch (Exception ex) { device.ContrastError=ex.Message; throw; }
             }
+            if (writePreset) {
+                try { NativeMonitor.WritePreset(device, chosen.Value); NativeMonitor.ReadGains(device); }
+                catch (Exception ex) { device.ColorError=ex.Message; throw; }
+            }
+            for (int i=0; i<3; i++) {
+                if (!writeGain[i]) continue;
+                try { NativeMonitor.WriteGain(device, i, gains[i]); }
+                catch (Exception ex) { device.ColorError=ex.Message; throw; }
+            }
         }, delegate(Exception error) {
             displays.Enabled=true;
             if (error != null) {
-                debounce.Stop(); brightnessPending=false; contrastPending=false;
+                debounce.Stop(); ClearPending();
                 UpdateSelection();
+                SetTitle(null);
                 ScheduleRecovery(true);
+                if (device.ColorError != null) SetStatus(status.Text + (status.Text.Length > 0 ? "\r\n" : "") + "Colors: " + device.ColorError);
             } else {
-                status.Text="Applied";
-                if (brightnessPending || contrastPending) { debounce.Stop(); debounce.Start(); }
+                // Refresh the UI from the monitor only when the user has not already moved on,
+                // otherwise a stale value would overwrite their newer choice.
+                bool newerChoice=brightnessPending || contrastPending || presetPending || gainPending[0] || gainPending[1] || gainPending[2];
+                if (writePreset && !newerChoice) UpdateSelection();
+                SetTitle("Applied"); SetStatus("");
+                if (brightnessPending || contrastPending || presetPending || gainPending[0] || gainPending[1] || gainPending[2]) { debounce.Stop(); debounce.Start(); }
             }
         });
     }
