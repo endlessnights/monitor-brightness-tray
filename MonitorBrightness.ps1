@@ -18,7 +18,9 @@ public static class TraySettings {
     public static string StartupCommand;
     public static void Configure(string scriptPath) {
         string powershell=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
-        StartupCommand="\"" + powershell + "\" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
+        string launcher=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(scriptPath), "MonitorBrightness.exe");
+        if (System.IO.File.Exists(launcher)) StartupCommand="\"" + launcher + "\"";
+        else StartupCommand="\"" + powershell + "\" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
     }
     public static bool AutostartEnabled {
         get {
