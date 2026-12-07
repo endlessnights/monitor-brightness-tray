@@ -198,7 +198,7 @@ public static class NativeMonitor {
         uint type, current, maximum, minimum;
         int vcpError=0;
         device.ContrastError=null;
-        for (int attempt=0; attempt<1; attempt++) {
+        for (int attempt=0; attempt<2; attempt++) {
             Pace();
             if (GetVCPFeatureAndVCPFeatureReply(device.Handle, 0x12, out type, out current, out maximum)) {
                 if (maximum == 0 || current > maximum) continue;
@@ -241,7 +241,7 @@ public static class NativeMonitor {
             }
             foreach (PhysicalMonitor item in items) {
                 MonitorDevice device = new MonitorDevice { Handle=item.Handle, Name=item.Description };
-                try { Read(device); } catch (Exception ex) { device.Error=ex.Message; }
+                try { Read(device); } catch (Exception) { try { Read(device); } catch (Exception ex) { device.Error=ex.Message; } }
                 try { ReadContrast(device); } catch (Exception ex) { device.ContrastError=ex.Message; }
                 if (device.Error == null) { try { ReadColor(device); } catch (Exception ex) { device.ColorError=ex.Message; } }
                 result.Add(device);
@@ -349,6 +349,7 @@ public sealed class BrightnessApp : ApplicationContext {
     bool exiting;
     int recoverySeconds=15;
     DateTime nextRecovery=DateTime.MinValue;
+    DateTime lastReload=DateTime.MinValue;
     List<MonitorDevice> devices = new List<MonitorDevice>();
     bool loading;
     bool brightnessPending;
@@ -499,6 +500,7 @@ public sealed class BrightnessApp : ApplicationContext {
         }
         debounce.Stop();
         ClearPending();
+        lastReload=DateTime.UtcNow;
         string previous = displays.SelectedItem == null ? null : displays.SelectedItem.ToString();
         loading=true;
         displays.Items.Clear();
@@ -652,6 +654,16 @@ public sealed class BrightnessApp : ApplicationContext {
         Rectangle area=Screen.FromPoint(Cursor.Position).WorkingArea;
         popup.Location=new Point(Math.Max(area.Left, Math.Min(Cursor.Position.X-popup.Width/2, area.Right-popup.Width)), Math.Max(area.Top, Math.Min(Cursor.Position.Y-popup.Height, area.Bottom-popup.Height)));
         popup.Show(); popup.Activate();
+        RefreshIfUnavailable();
+    }
+    // Opening the window retries at once if a slider is unavailable, skipping the recovery pause.
+    // The 10 s gap keeps repeated clicks from flooding a struggling DDC/CI link.
+    void RefreshIfUnavailable() {
+        if (busy || debounce.Enabled || (DateTime.UtcNow-lastReload).TotalSeconds < 10) return;
+        MonitorDevice d=displays.SelectedItem as MonitorDevice;
+        if (d != null && d.Error == null && d.ContrastError == null) return;
+        nextRecovery=DateTime.MinValue;
+        Reload();
     }
     protected override void ExitThreadCore() {
         recovery.Stop(); debounce.Stop();
